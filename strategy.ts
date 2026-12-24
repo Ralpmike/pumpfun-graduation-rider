@@ -63,6 +63,10 @@ export interface Params {
   fadeSol: number;
   /** Exit after this many slots held. */
   maxHold: number;
+  /** Exit when the window's distinct buyers fall below this (the crowd left). 0 = off. */
+  exitBuyers: number;
+  /** First buy only while real SOL is at least this share of the best the curve has shown (still rising). 0 = off. */
+  nearHigh: number;
   /** Most graduation positions open at once. */
   maxMain: number;
   /** Most SOL at cost across graduation positions at once. */
@@ -80,9 +84,9 @@ export const DEFAULT_PARAMS: Params = {
   window: 100,
   minRq: 66,
   maxRq: 80,
-  minBuyers: 60,
+  minBuyers: 80,
   minSellers: 15,
-  minSellRatio: 0.3,
+  minSellRatio: 0.4,
   maxTopShare: 0.3,
   minBigBuy: 1.5,
   minNet: 0,
@@ -94,6 +98,8 @@ export const DEFAULT_PARAMS: Params = {
   fadeWindow: 20,
   fadeSol: 1000,
   maxHold: 4000,
+  exitBuyers: 0,
+  nearHigh: 0.95,
   maxMain: 3,
   maxExposureSol: 6,
   maxEntries: 1,
@@ -136,6 +142,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   /** Coins with a filled buy and a filled sell of the bot's own (what the guardrail counts). */
   const boughtCoins = new Set<Pubkey>();
   const tripCoins = new Set<Pubkey>();
+  /** Best recorded real SOL (SOL) each curve has shown. */
+  const bestRq = new Map<Pubkey, number>();
   let firstTime: number | null = null;
   let lastTime: number | null = null;
 
@@ -174,6 +182,13 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return top <= p.maxTopShare * buySol;
   };
 
+  /** Distinct buying wallets on the tape (already trimmed to the window). */
+  const buyerCount = (t: Tape): number => {
+    const users = new Set<string>();
+    for (const tr of t.trades) if (tr.buy) users.add(tr.user);
+    return users.size;
+  };
+
   /** Net recorded SOL over the last w slots. */
   const flow = (t: Tape, now: number, w: number): number => {
     let net = 0;
@@ -202,6 +217,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (e.event !== 'TradeEvent') continue;
         tapeOf(e.mint).trades.push({ slot: e.slot, buy: e.is_buy, sol: Number(e.sol_amount) / LAMPORTS, user: e.user });
         traded.add(e.mint);
+        const rqNow = Number(e.real_quote_reserves) / LAMPORTS;
+        if (rqNow > (bestRq.get(e.mint) ?? 0)) bestRq.set(e.mint, rqNow);
       }
       for (const mint of traded) {
         const t = tapes.get(mint)!;
@@ -243,6 +260,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
         if (!exit && flow(tapeOf(mint), now, p.fadeWindow) < -p.fadeSol) exit = true;
         if (!exit && now - h.opened > p.maxHold) exit = true;
+        if (!exit && p.exitBuyers > 0 && buyerCount(tapeOf(mint)) < p.exitBuyers) exit = true;
         if (!exit) continue;
         h.exiting = true;
         if ((pendingByMint.get(mint)?.sells ?? 0) > 0) continue;
@@ -281,6 +299,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (h === undefined) {
           if (slotsLeft <= 0 || mainOpen >= p.maxMain || t.entries >= p.maxEntries) continue;
           if (rq < p.minRq || rq > p.maxRq) continue;
+          if (p.nearHigh > 0) {
+            const best = bestRq.get(mint) ?? rq;
+            if (rq < best * p.nearHigh) continue;
+          }
           if (!crowdOk(t)) continue;
           want = p.stakeSol;
         } else {
