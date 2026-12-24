@@ -17,6 +17,12 @@
 // batches inside the 1%-of-real-reserve cap per reply, and then either rides it into completion or
 // cuts it fast when the curve rolls over.
 //
+// Since v4 the bot enters earlier (real SOL from 25), where a curve that goes on to fill multiplies
+// several times over, and treats the first buy as a scout: once the position is up addIfUp it keeps
+// adding cap-sized buys while the crowd holds, up to maxStakeSol, banks half at +bankAt and lets the
+// rest run under a trailing stop (trail) or into completion. The crowd test is what makes this work:
+// on the dev window a looser one (40 buyers or fewer) drew the account down past the 50% guardrail.
+//
 // Exits: the curve's real SOL falls more than rqDrop below its best since entry, the position's close
 // value falls below cost * (1 - stopLoss), the crowd dries up (net SOL over the last fadeWindow slots
 // below -fadeSol), or the position is older than maxHold slots. Completion closes it on its own.
@@ -67,6 +73,13 @@ export interface Params {
   exitBuyers: number;
   /** First buy only while real SOL is at least this share of the best the curve has shown (still rising). 0 = off. */
   nearHigh: number;
+  /** Add to a winner past stakeSol, up to this many SOL in all, while it is up at least addIfUp. 0 = off. */
+  maxStakeSol: number;
+  addIfUp: number;
+  /** Sell half the position once its close value reaches cost * (1 + bankAt). 0 = off. */
+  bankAt: number;
+  /** Once banked, sell the rest when close value falls this share below its best. 0 = off. */
+  trail: number;
   /** Most graduation positions open at once. */
   maxMain: number;
   /** Most SOL at cost across graduation positions at once. */
@@ -82,26 +95,30 @@ export interface Params {
 
 export const DEFAULT_PARAMS: Params = {
   window: 100,
-  minRq: 62,
+  minRq: 25,
   maxRq: 80,
-  minBuyers: 80,
+  minBuyers: 65,
   minSellers: 15,
   minSellRatio: 0.4,
   maxTopShare: 0.3,
   minBigBuy: 1.5,
   minNet: 0,
-  stakeSol: 3,
+  stakeSol: 1,
   minBuySol: 0.02,
   buySlipBps: 2000,
-  rqDrop: 30,
+  rqDrop: 12,
   stopLoss: 0.3,
   fadeWindow: 20,
   fadeSol: 1000,
   maxHold: 4000,
   exitBuyers: 0,
-  nearHigh: 0.95,
+  nearHigh: 0.9,
+  maxStakeSol: 6,
+  addIfUp: 0.1,
+  bankAt: 0.8,
+  trail: 0.3,
   maxMain: 3,
-  maxExposureSol: 6,
+  maxExposureSol: 7,
   maxEntries: 1,
   targetCoins: 24,
   paceSecs: 10_800,
@@ -132,6 +149,11 @@ interface Held {
   peakRq: number;
   exiting: boolean;
   filled: boolean;
+  /** Best close value (SOL) seen while held, and the latest one. */
+  peakValue: number;
+  lastValue: number;
+  /** Half the position was sold at the bank target. */
+  banked: boolean;
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
@@ -255,7 +277,17 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const vt = Number(curve.virtual_token_reserves);
         const value = ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx;
         const cost = Number(pos.cost_lamports) / LAMPORTS;
+        h.lastValue = value;
+        if (value > h.peakValue) h.peakValue = value;
+        // Bank half of a winner once, then let the rest run under a trailing stop.
+        if (p.bankAt > 0 && !h.banked && !h.exiting && value >= cost * (1 + p.bankAt) && !pendingByMint.has(mint)) {
+          if (orders.length >= cap) break;
+          h.banked = true;
+          orders.push({ side: 'sell', mint, token_amount: pos.token_amount / 2n, max_slippage_bps: 10_000 });
+          continue;
+        }
         let exit = h.exiting;
+        if (!exit && h.banked && p.trail > 0 && value < h.peakValue * (1 - p.trail)) exit = true;
         if (!exit && rq < h.peakRq - p.rqDrop) exit = true;
         if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
         if (!exit && flow(tapeOf(mint), now, p.fadeWindow) < -p.fadeSol) exit = true;
@@ -306,12 +338,17 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           if (!crowdOk(t)) continue;
           want = p.stakeSol;
         } else {
-          // Build the position over later batches while the curve is still climbing and the crowd holds.
-          if (h.exiting || h.invested >= p.stakeSol - p.minBuySol) continue;
+          // Build the position over later batches while the curve is still climbing and the crowd holds;
+          // past stakeSol, keep adding to a winner (up at least addIfUp) up to maxStakeSol.
+          if (h.exiting || h.banked) continue;
           if ((pendingByMint.get(mint)?.buys ?? 0) > 0) continue;
           if (rq < h.peakRq - p.rqDrop / 2 || rq > p.maxRq + 4) continue;
           if (!crowdOk(t)) continue;
-          want = p.stakeSol - h.invested;
+          const pos = state.positions.get(mint);
+          const winning = pos !== undefined && h.lastValue >= (Number(pos.cost_lamports) / LAMPORTS) * (1 + p.addIfUp);
+          const target = winning && p.maxStakeSol > p.stakeSol ? p.maxStakeSol : p.stakeSol;
+          if (h.invested >= target - p.minBuySol) continue;
+          want = target - h.invested;
         }
         const capSol = Number(state.maxBuyLamports(mint)) / LAMPORTS;
         let amount = Math.min(capSol, want, p.maxExposureSol - exposure);
@@ -321,7 +358,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         free -= amount + tx;
         exposure += amount;
         if (h === undefined) {
-          held.set(mint, { opened: now, invested: amount, peakRq: rq, exiting: false, filled: false });
+          held.set(mint, { opened: now, invested: amount, peakRq: rq, exiting: false, filled: false, peakValue: 0, lastValue: 0, banked: false });
           t.entries++;
           slotsLeft--;
           mainOpen++;
