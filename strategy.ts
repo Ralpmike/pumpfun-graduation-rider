@@ -82,7 +82,7 @@ export interface Params {
 
 export const DEFAULT_PARAMS: Params = {
   window: 100,
-  minRq: 66,
+  minRq: 62,
   maxRq: 80,
   minBuyers: 80,
   minSellers: 15,
@@ -90,7 +90,7 @@ export const DEFAULT_PARAMS: Params = {
   maxTopShare: 0.3,
   minBigBuy: 1.5,
   minNet: 0,
-  stakeSol: 1.5,
+  stakeSol: 3,
   minBuySol: 0.02,
   buySlipBps: 2000,
   rqDrop: 30,
