@@ -23,6 +23,12 @@
 // rest run under a trailing stop (trail) or into completion. The crowd test is what makes this work:
 // on the dev window a looser one (40 buyers or fewer) drew the account down past the 50% guardrail.
 //
+// v5 tightens the crowd test and the stop: no single wallet may hold more than 20% of the window's buy
+// SOL (a pump led by one wallet can end the moment that wallet sells), the window needs a buy of 2 SOL or more, and a
+// position is cut at -24% instead of -30%. The values sit inside a flat region of the sweep (stop
+// 0.22-0.28, rqDrop 12-13 all beat v4 on the full window and 3 of 4 quarters), away from the edges
+// where it breaks: a stop of 0.18 shakes out a winner, an rqDrop of 15 holds a loser too long.
+//
 // Exits: the curve's real SOL falls more than rqDrop below its best since entry, the position's close
 // value falls below cost * (1 - stopLoss), the crowd dries up (net SOL over the last fadeWindow slots
 // below -fadeSol), or the position is older than maxHold slots. Completion closes it on its own.
@@ -100,14 +106,14 @@ export const DEFAULT_PARAMS: Params = {
   minBuyers: 65,
   minSellers: 15,
   minSellRatio: 0.4,
-  maxTopShare: 0.3,
-  minBigBuy: 1.5,
+  maxTopShare: 0.2,
+  minBigBuy: 2,
   minNet: 0,
   stakeSol: 1,
   minBuySol: 0.02,
   buySlipBps: 2000,
-  rqDrop: 12,
-  stopLoss: 0.3,
+  rqDrop: 13,
+  stopLoss: 0.24,
   fadeWindow: 20,
   fadeSol: 1000,
   maxHold: 4000,
